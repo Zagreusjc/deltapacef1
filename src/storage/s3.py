@@ -60,6 +60,8 @@ class S3ArtifactStore:
     ARTIFACT_FEATURES = "features.csv"
     ARTIFACT_DEGRADATION = "degradation.csv"
     ARTIFACT_TEAM_SUMMARY = "team_summary.csv"
+    ARTIFACT_STINTS = "stints.csv"
+    ARTIFACT_STRATEGY = "strategy.csv"
     ARTIFACT_REPORT = "report.md"
 
     def __init__(
@@ -185,6 +187,8 @@ class S3ArtifactStore:
         features: pd.DataFrame | None = None,
         degradation: pd.DataFrame | None = None,
         team_summary: pd.DataFrame | None = None,
+        stints: pd.DataFrame | None = None,
+        strategy: pd.DataFrame | None = None,
     ) -> dict[str, bool]:
         """Upload processed session DataFrames under the standard key layout."""
         prefix = self.settings.processed_prefix(race)
@@ -209,6 +213,21 @@ class S3ArtifactStore:
         if team_summary is not None:
             results["team_summary"] = self.upload_dataframe(
                 team_summary, f"{prefix}/{self.ARTIFACT_TEAM_SUMMARY}"
+            )
+        if stints is not None:
+            results["stints"] = self.upload_dataframe(
+                stints, f"{prefix}/{self.ARTIFACT_STINTS}"
+            )
+        if strategy is not None:
+            # list-valued columns (StintLaps / Compounds) do not round-trip via CSV
+            flat = strategy.copy()
+            for col in ("StintLaps", "Compounds"):
+                if col in flat.columns:
+                    flat[col] = flat[col].apply(
+                        lambda v: "|".join(map(str, v)) if isinstance(v, (list, tuple)) else v
+                    )
+            results["strategy"] = self.upload_dataframe(
+                flat, f"{prefix}/{self.ARTIFACT_STRATEGY}"
             )
         return results
 
