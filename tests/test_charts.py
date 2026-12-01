@@ -46,3 +46,23 @@ def test_generate_all_charts_with_minimal_data(tmp_path: Path):
     assert len(paths) >= 2
     for p in paths:
         assert p.exists()
+
+
+def test_charts_tolerate_nan_identity_and_unreliable_fits(tmp_path: Path):
+    """NaN names/colours must not crash or print 'nan'; unreliable fits are not drawn."""
+    import numpy as np
+
+    degradation = pd.DataFrame(
+        {
+            "Driver": ["VER", "LEC"],
+            "FullName": [np.nan, "Charles Leclerc"],
+            "TeamName": ["Red Bull Racing", "Ferrari"],
+            "TeamColor": [np.nan, "E80020"],
+            "Compound": ["MEDIUM", "MEDIUM"],
+            "DegradationPerLap": [0.04, 0.9],
+            "BasePaceSeconds": [89.0, 89.0],
+            "IsReliable": [True, False],
+        }
+    )
+    assert plot_degradation_bars(degradation, tmp_path)[0].exists()
+    assert plot_degradation_bars(degradation.assign(IsReliable=False), tmp_path) == []
