@@ -39,7 +39,10 @@ import logging
 import numpy as np
 import pandas as pd
 
-from src.config import PHYSICS, F1Physics
+from src.config import ML_SETTINGS, PHYSICS, F1Physics, MLSettings
+from src.quality import lap_quality_mask
+
+__all__ = ["FeatureEngineer", "lap_quality_mask"]
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +55,21 @@ class FeatureEngineer:
     physics:
         The :class:`~src.config.F1Physics` constants (max fuel, penalty rate).
         Injected so unit tests can supply alternative assumptions.
+    settings:
+        :class:`~src.config.MLSettings` — lap-quality filter thresholds used to
+        flag ``IsRepresentative`` laps.
 
     The class is intentionally *stateless* between calls: :meth:`transform`
     takes frames in and returns a new enriched frame, never mutating its inputs.
     """
 
-    def __init__(self, physics: F1Physics = PHYSICS) -> None:
+    def __init__(
+        self,
+        physics: F1Physics = PHYSICS,
+        settings: MLSettings = ML_SETTINGS,
+    ) -> None:
         self.physics = physics
+        self.settings = settings
 
     # ------------------------------------------------------------------
     # Public API
@@ -75,6 +86,7 @@ class FeatureEngineer:
             2. Add fuel-corrected lap time.
             3. Add tyre-age features (per-stint lap counter).
             4. Merge weather and derive track-temperature metrics.
+            5. Flag representative racing laps (``IsRepresentative``).
 
         Returns a **new** DataFrame; the input frames are left untouched.
         """
@@ -89,6 +101,7 @@ class FeatureEngineer:
         df = self._add_fuel_corrected_time(df)
         df = self._add_tyre_age(df)
         df = self._merge_weather(df, weather)
+        df["IsRepresentative"] = lap_quality_mask(df, self.settings)
 
         logger.info(
             "Engineered %d features across %d laps (race length ~%d laps).",
@@ -169,12 +182,13 @@ class FeatureEngineer:
         Strategy
         --------
         * Use a time-ordered ``merge_asof`` to snap each lap to the nearest
-          preceding weather sample (weather is logged on its own cadence).
+          weather sample in time (weather is logged on its own cadence).
         * Derive metrics that capture *track evolution*, which correlates with
           tyre thermal degradation:
               - ``TrackTemp``         : absolute tarmac temperature (deg C)
               - ``TrackTempDelta``    : change vs. the session's opening reading
-              - ``TrackTempRoll5``    : 5-lap rolling mean (smooths sensor noise)
+              - ``TrackTempRoll5``    : 5-lap rolling mean *per driver* (smooths
+                                        sensor noise)
 
         If no usable weather feed exists, the metric columns are filled with NaN
         so downstream code has a consistent schema to rely on.
@@ -226,11 +240,23 @@ class FeatureEngineer:
             direction="nearest",
         )
 
-        baseline = merged_valid["TrackTemp"].iloc[0]
+        # Baseline = the session's opening weather reading (not whichever lap
+        # happens to sort first).
+        opening = right["TrackTemp"].dropna()
+        baseline = opening.iloc[0] if len(opening) else merged_valid["TrackTemp"].iloc[0]
         merged_valid["TrackTempDelta"] = merged_valid["TrackTemp"] - baseline
-        merged_valid["TrackTempRoll5"] = (
-            merged_valid["TrackTemp"].rolling(window=5, min_periods=1).mean()
-        )
+
+        # Rolling mean over each driver's own consecutive laps. (A plain rolling
+        # window over the time-sorted frame would mix 20 drivers' rows.)
+        if "Driver" in merged_valid.columns:
+            merged_valid = merged_valid.sort_values(["Driver", "Time"])
+            merged_valid["TrackTempRoll5"] = merged_valid.groupby("Driver")[
+                "TrackTemp"
+            ].transform(lambda s: s.rolling(window=5, min_periods=1).mean())
+        else:
+            merged_valid["TrackTempRoll5"] = (
+                merged_valid["TrackTemp"].rolling(window=5, min_periods=1).mean()
+            )
 
         # Laps without a timestamp keep the schema but get NaN weather metrics.
         left_invalid = left_invalid.copy()
@@ -241,5 +267,5 @@ class FeatureEngineer:
         merged = merged.drop(columns=["_row_id"])
 
         # Restore original lap ordering (LapNumber) for readability downstream.
-        sort_key = "LapNumber" if "LapNumber" in merged.columns else "Time"
-        return merged.sort_values(sort_key).reset_index(drop=True)
+        sort_keys = [k for k in ("LapNumber", "Driver") if k in merged.columns] or ["Time"]
+        return merged.sort_values(sort_keys, kind="stable").reset_index(drop=True)

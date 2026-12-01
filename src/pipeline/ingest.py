@@ -36,6 +36,14 @@ from src.config import DATA_DIR, DEFAULT_RACE, RaceContext
 logger = logging.getLogger(__name__)
 
 
+def _event_name(session) -> str:
+    """Best-effort event name for log messages (never raises)."""
+    try:
+        return str(session.event.get("EventName", "session"))
+    except Exception:  # noqa: BLE001
+        return "session"
+
+
 class SessionLoadError(RuntimeError):
     """Raised when a session cannot be fetched or parsed by FastF1."""
 
@@ -71,10 +79,8 @@ class SessionLoader:
         self.race: RaceContext = race or DEFAULT_RACE
         self.cache_dir: Path = Path(cache_dir)
 
-        # FastF1 cache MUST remain on local disk (see module docstring).
-        # S3 sync for team cache reuse is handled by src.storage.s3.
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        fastf1.Cache.enable_cache(str(self.cache_dir))
+        # NOTE: the FastF1 cache is enabled in ``load()``, not here, so merely
+        # constructing a loader has no filesystem / global-state side effects.
 
         # Populated lazily by ``load()``.
         self._session: fastf1.core.Session | None = None
@@ -105,6 +111,11 @@ class SessionLoader:
         SessionLoadError
             If FastF1 cannot resolve or download the requested session.
         """
+        # FastF1 cache MUST remain on local disk (see module docstring).
+        # S3 sync for team cache reuse is handled by src.storage.s3.
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        fastf1.Cache.enable_cache(str(self.cache_dir))
+
         try:
             logger.info("Loading session: %s", self.race.label())
             session = fastf1.get_session(
@@ -118,15 +129,36 @@ class SessionLoader:
                 weather=True,
                 messages=False,
             )
+            # IMPORTANT: FastF1 does not raise when a data stream fails to
+            # download — it logs a warning and leaves the stream "not loaded".
+            # The failure only surfaces when the data is touched, so touch it
+            # here and normalise everything to ``SessionLoadError``.
+            raw_laps = session.laps
         except Exception as exc:  # noqa: BLE001 - normalise to one error type
             raise SessionLoadError(
-                f"Failed to load {self.race.label()}: {exc}"
+                f"Failed to load {self.race.label()}: {exc}. FastF1 could not "
+                "fetch the session data - check your network connection, that "
+                "the session exists for that year/event, and (for recent "
+                "sessions) that the data has been published."
             ) from exc
 
+        if raw_laps is None or len(raw_laps) == 0:
+            raise SessionLoadError(
+                f"Failed to load {self.race.label()}: FastF1 returned no laps."
+            )
+
+        # Results (identity) are optional: without them charts fall back to
+        # driver codes and grey bars, but the analysis itself still runs.
+        try:
+            raw_results = session.results
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Session results unavailable (%s); identity disabled.", exc)
+            raw_results = None
+
         self._session = session
-        self._laps = self._clean_laps(session.laps)
+        self._laps = self._clean_laps(raw_laps)
         self._weather = self._extract_weather(session)
-        self._results = self._clean_results(session.results)
+        self._results = self._clean_results(raw_results)
         logger.info(
             "Loaded %d laps and %d weather samples for %s",
             len(self._laps),
@@ -186,7 +218,7 @@ class SessionLoader:
 
         # Convert the primary target (lap time) into seconds for modelling.
         if "LapTime" in laps.columns:
-            laps["LapTimeSeconds"] = laps["LapTime"].dt.total_seconds()
+            laps["LapTimeSeconds"] = pd.to_timedelta(laps["LapTime"]).dt.total_seconds()
 
         # Retain a focused, well-named subset. ``errors='ignore'`` keeps this
         # resilient across FastF1 versions that may rename/omit columns.
@@ -267,11 +299,15 @@ class SessionLoader:
         feature layer can decide how to handle missing temperatures.
         """
         expected_cols = ["Time", "AirTemp", "TrackTemp", "Humidity", "Rainfall"]
-        weather = getattr(session, "weather_data", None)
+        try:
+            weather = getattr(session, "weather_data", None)
+        except Exception as exc:  # noqa: BLE001 - FastF1 raises DataNotLoadedError
+            logger.warning("Weather stream unavailable (%s).", exc)
+            weather = None
 
         if weather is None or len(weather) == 0:
             logger.warning("No weather data for %s; returning empty frame.",
-                           session.event.get("EventName", "session"))
+                           _event_name(session))
             return pd.DataFrame(columns=expected_cols)
 
         weather = weather.copy()

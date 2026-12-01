@@ -56,14 +56,9 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parents[1]
 DATA_DIR: Path = PROJECT_ROOT / "data"          # Local FastF1 API cache staging.
 REPORTS_DIR: Path = PROJECT_ROOT / "reports"     # Local report staging before S3 upload.
 
-
-def _ensure_dirs() -> None:
-    """Create runtime directories on first import so callers never worry about it."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-
-
-_ensure_dirs()
+# Directories are created lazily by the code that writes into them
+# (``SessionLoader`` for DATA_DIR, the CLI for REPORTS_DIR) — importing this
+# module must stay free of filesystem side effects.
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +69,7 @@ def _env_with_default(key: str, default: str) -> str:
     return os.getenv(key) or default
 
 
-def _env_flag(key: str, default: bool = False) -> bool:
+def env_flag(key: str, default: bool = False) -> bool:
     """Parse a boolean environment variable (``true`` / ``1`` / ``yes``)."""
     raw = os.getenv(key)
     if raw is None:
@@ -101,7 +96,7 @@ def _aws_credentials_available() -> bool:
         return False
 
 
-def _slugify(value: str | int) -> str:
+def slugify(value: str | int) -> str:
     """Turn a grand-prix identifier into a safe S3 path segment."""
     text = str(value).strip().lower()
     text = re.sub(r"[^a-z0-9]+", "-", text)
@@ -141,16 +136,20 @@ class AWSSettings:
 
     @property
     def use_s3(self) -> bool:
-        """True when S3 uploads are enabled and credentials are available.
+        """True when S3 uploads are enabled.
 
-        Enabled when ``DELTAPACE_S3_BUCKET`` is set **and** either:
-        * ``DELTAPACE_USE_S3=true`` is set explicitly, **or**
-        * AWS credentials resolve via the default boto3 chain.
+        Requires ``DELTAPACE_S3_BUCKET``. Then:
+
+        * ``DELTAPACE_USE_S3`` set explicitly -> that value wins (``false``
+          really disables uploads, even when AWS credentials exist);
+        * ``DELTAPACE_USE_S3`` unset/empty -> enabled only if AWS credentials
+          resolve via the default boto3 chain.
         """
         if not self.s3_bucket:
             return False
-        if _env_flag("DELTAPACE_USE_S3"):
-            return True
+        raw = os.getenv("DELTAPACE_USE_S3")
+        if raw is not None and raw.strip() != "":
+            return env_flag("DELTAPACE_USE_S3")
         return _aws_credentials_available()
 
     def _base(self) -> str:
@@ -159,12 +158,12 @@ class AWSSettings:
 
     def processed_prefix(self, race: "RaceContext") -> str:
         """S3 key prefix for processed session artifacts (parquet/csv)."""
-        gp = _slugify(race.grand_prix)
+        gp = slugify(race.grand_prix)
         return f"{self._base()}/processed/{race.year}/{gp}/{race.session}"
 
     def reports_prefix(self, race: "RaceContext") -> str:
         """S3 key prefix for generated Markdown reports."""
-        gp = _slugify(race.grand_prix)
+        gp = slugify(race.grand_prix)
         return f"{self._base()}/reports/{race.year}/{gp}/{race.session}"
 
     def cache_prefix(self) -> str:
@@ -183,10 +182,14 @@ class BedrockSettings:
     pipeline skips the network call and emits a local template report instead
     (useful for CI and offline development).
 
-    ``mock_mode`` is True when:
-    * ``DELTAPACE_MOCK_LLM=true``, or
-    * ``DELTAPACE_CI=true`` (explicit CI flag), or
-    * AWS credentials are unavailable (Bedrock client cannot be initialised).
+    ``mock_mode`` is True (offline template) unless live Bedrock was asked for
+    explicitly: it is True when
+
+    * ``DELTAPACE_CI=true``, or
+    * ``DELTAPACE_MOCK_LLM`` is unset/empty or true (offline is the default), or
+    * AWS credentials are unavailable (the Bedrock client cannot be initialised).
+
+    Live Bedrock therefore needs ``DELTAPACE_MOCK_LLM=false`` *and* credentials.
     """
 
     model_id: str = field(
@@ -205,7 +208,12 @@ class BedrockSettings:
     @property
     def mock_mode(self) -> bool:
         """True when Bedrock should be bypassed in favour of a local stub."""
-        if _env_flag("DELTAPACE_MOCK_LLM") or _env_flag("DELTAPACE_CI"):
+        if env_flag("DELTAPACE_CI"):
+            return True
+        raw = os.getenv("DELTAPACE_MOCK_LLM")
+        if raw is None or raw.strip() == "":
+            return True
+        if env_flag("DELTAPACE_MOCK_LLM"):
             return True
         return not _aws_credentials_available()
 
@@ -235,6 +243,22 @@ class RaceContext:
     year: int = 2023
     grand_prix: str | int = "Bahrain"
     session: str = "R"
+
+    # Sessions whose fuel-burn / tyre-wear physics the pipeline models.
+    RACE_SESSIONS = frozenset({"R", "S"})
+    _SESSION_ALIASES = {"RACE": "R", "SPRINT": "S"}
+
+    def __post_init__(self) -> None:
+        code = str(self.session).strip().upper()
+        self.session = self._SESSION_ALIASES.get(code, code)
+
+    def is_race_like(self) -> bool:
+        """True for Race / Sprint, where a fuel-burn + tyre-wear model is valid.
+
+        Practice and qualifying laps are run on low/variable fuel with
+        out-laps and push laps, so degradation modelling does not apply.
+        """
+        return self.session in self.RACE_SESSIONS
 
     def label(self) -> str:
         """Human-readable identifier used in logs, cache keys, and reports."""
@@ -296,8 +320,39 @@ class MLSettings:
     # Exclude laps where FastF1 marks IsAccurate == False (when column exists).
     require_accurate_laps: bool = True
 
-    # Future Phase: pit-stop loss assumption (seconds) for crossover modelling.
+    # --- Lap-quality filters (what counts as a "representative" racing lap) ---
+    # Only green-flag laps (FastF1 TrackStatus == "1") — SC/VSC/yellow laps are
+    # 30+ seconds off pace and would swamp the wear signal.
+    green_flag_only: bool = True
+    # Drop in-laps and out-laps (PitInTime / PitOutTime present).
+    exclude_pit_laps: bool = True
+    # Lap 1 is a standing start in traffic.
+    exclude_first_lap: bool = True
+    # FastF1's "quick lap" rule: keep laps within this ratio of the fastest
+    # clean lap (1.07 == the 107 % rule).
+    quick_lap_ratio: float = 1.07
+
+    # --- Fit reliability ---
+    # A fit is only ranked / quoted in headlines when R^2 >= min_r2 AND the
+    # slope is positive (a negative slope is track evolution or an
+    # over-corrected fuel model, not tyre wear).
+    min_r2: float = 0.25
+    # Bootstrap resamples used for the slope confidence interval.
+    bootstrap_iterations: int = 200
+    bootstrap_seed: int = 0
+    # Fuel penalty range (s/kg) used to show how sensitive each slope is to the
+    # fuel assumption in F1Physics. The point estimate uses F1Physics.
+    fuel_penalty_low: float = 0.02
+    fuel_penalty_high: float = 0.04
+
+    # Assumed time lost per pit stop (seconds) for strategy simulation. Varies
+    # by circuit (roughly 18-30 s); override per race when known.
     pit_stop_loss_seconds: float = 22.0
+
+    # A compound needs at least this many reliable driver fits before the
+    # strategy simulator will plan stints on it (one driver's run is anecdote).
+    # Ignored when that would leave fewer than two compounds.
+    min_compound_fits: int = 2
 
 
 # ---------------------------------------------------------------------------
@@ -308,4 +363,20 @@ AWS_SETTINGS = AWSSettings()
 BEDROCK_SETTINGS = BedrockSettings()
 PHYSICS = F1Physics()
 ML_SETTINGS = MLSettings()
-DEFAULT_RACE = RaceContext()
+def _default_race() -> RaceContext:
+    """Default race, optionally overridden by DELTAPACE_YEAR / _GP / _SESSION."""
+    gp: str | int = _env_with_default("DELTAPACE_GP", "Bahrain")
+    if isinstance(gp, str) and gp.isdigit():
+        gp = int(gp)
+    try:
+        year = int(_env_with_default("DELTAPACE_YEAR", "2023"))
+    except ValueError:
+        year = 2023
+    return RaceContext(
+        year=year,
+        grand_prix=gp,
+        session=_env_with_default("DELTAPACE_SESSION", "R"),
+    )
+
+
+DEFAULT_RACE = _default_race()

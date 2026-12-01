@@ -1,22 +1,24 @@
 # ---------------------------------------------------------------------------
 # DeltaPace :: Python dependencies
-# Pinned to major versions known to be mutually compatible (Python 3.10+).
-# Install with:  pip install -r requirements.txt
+# Version ranges: lower bound = oldest tested, upper bound = next major (so a
+# breaking major release cannot silently break a fresh install).
+# Install with:  pip install -r requirements.txt     (or: pip install -e .)
+# Supports Python 3.9+ (CI runs 3.9 and 3.12).
 # ---------------------------------------------------------------------------
 
 # --- Data Ingestion -------------------------------------------------------
-fastf1>=3.3.0            # Official F1 timing/telemetry API wrapper (+ caching)
-pandas>=2.1.0            # Tabular data manipulation
-numpy>=1.26.0            # Numerical backbone for pandas/sklearn
+fastf1>=3.3.0,<4         # Official F1 timing/telemetry API wrapper (+ caching)
+pandas>=2.1.0,<3         # Tabular data manipulation
+numpy>=1.26.0,<3         # Numerical backbone for pandas/sklearn
 
 # --- Machine Learning -----------------------------------------------------
-scikit-learn>=1.4.0      # Regression models for tire degradation
+scikit-learn>=1.4.0,<2   # Regression models for tire degradation
 
 # --- AWS Cloud ------------------------------------------------------------
-boto3>=1.34.0            # S3 durable storage + Bedrock runtime (Converse API)
+boto3>=1.34.0,<2         # S3 durable storage + Bedrock runtime (Converse API)
 
 # --- Visualization --------------------------------------------------------
-matplotlib>=3.8.0        # Race charts (degradation bars, tyre curves, team pace)
+matplotlib>=3.8.0,<4     # Race charts
 
 # --- Configuration --------------------------------------------------------
-python-dotenv>=1.0.0     # Loads .env into environment variables
+python-dotenv>=1.0.0,<2  # Loads .env into environment variables

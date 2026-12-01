@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deltapace"
+version = "0.5.0"
+description = "Deterministic Formula 1 tyre-strategy analytics: degradation models, strategy crossover, charts and a fan-readable report."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "fastf1>=3.3.0,<4",
+    "pandas>=2.1.0,<3",
+    "numpy>=1.26.0,<3",
+    "scikit-learn>=1.4.0,<2",
+    "boto3>=1.34.0,<2",
+    "matplotlib>=3.8.0,<4",
+    "python-dotenv>=1.0.0,<2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+deltapace = "src.run:main"
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore::DeprecationWarning:matplotlib.*",
+    "ignore::pyparsing.warnings.PyparsingDeprecationWarning",
+]

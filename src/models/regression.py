@@ -13,13 +13,20 @@ Model (per driver + compound group)::
 slope of +0.05 means each additional lap on that set costs roughly five
 hundredths of a second — the rising line fans will see in Phase 4 charts.
 
-Future crossover (not implemented here)
----------------------------------------
-Phase 3 stops at per-driver degradation. Phase 5+ will compare cumulative time
-lost over stint length against ``MLSettings.pit_stop_loss_seconds`` to estimate
-where a 2-stop strategy overtakes a 3-stop — the "crossover lap". The result
-dataclass and ``predict_lap_time`` method are structured so that logic can plug
-in without rewriting the fitter.
+Quality controls
+----------------
+* Only **representative laps** are fitted (green flag, no pit laps, not lap 1,
+  within 107 % — see :func:`src.quality.lap_quality_mask`).
+* Each fit carries a bootstrap 95 % confidence interval for the slope and a
+  **fuel sensitivity band** (``DegradationLow``/``DegradationHigh``): the slope
+  re-estimated with the fuel penalty at ``MLSettings.fuel_penalty_low/high``.
+  Fuel burn and tyre age are collinear within a stint, so the absolute slope is
+  only as good as the fuel assumption; the band makes that visible.
+* ``IsReliable`` is True when R^2 >= ``MLSettings.min_r2`` and the slope is
+  positive. Rankings and headlines use reliable fits only.
+
+Strategy simulation (2-stop vs 3-stop crossover) lives in
+:mod:`src.models.strategy` and consumes this module's output.
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ import pandas as pd
 from sklearn.linear_model import LinearRegression
 
 from src.config import ML_SETTINGS, MLSettings
+from src.quality import lap_quality_mask
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +62,70 @@ class DegradationFit:
     r2_score: float
     sample_count: int
     stint_count: int
+    # Defaults keep the dataclass constructible from older call sites.
+    slope_ci_low: float = float("nan")  # bootstrap 95 % CI on the slope
+    slope_ci_high: float = float("nan")
+    slope_fuel_low: float = float("nan")  # slope if fuel penalty = fuel_penalty_low
+    slope_fuel_high: float = float("nan")  # slope if fuel penalty = fuel_penalty_high
+    max_tyre_age: float = float("nan")  # oldest tyre age observed in the group
+    is_reliable: bool = True
+
+
+DEGRADATION_COLUMNS: list[str] = [
+    "Driver",
+    "FullName",
+    "TeamName",
+    "TeamColor",
+    "Compound",
+    "DegradationPerLap",
+    "BasePaceSeconds",
+    "R2Score",
+    "SampleCount",
+    "StintCount",
+    "SlopeCILow",
+    "SlopeCIHigh",
+    "DegradationLow",
+    "DegradationHigh",
+    "MaxTyreAge",
+    "IsReliable",
+]
+
+
+def _ols_slope(x: np.ndarray, y: np.ndarray) -> float:
+    """Closed-form simple-regression slope (NaN when x has no variance)."""
+    xc = x - x.mean()
+    denom = float((xc**2).sum())
+    if denom == 0.0:
+        return float("nan")
+    return float((xc * (y - y.mean())).sum() / denom)
+
+
+def bootstrap_slope_ci(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    iterations: int,
+    seed: int,
+    level: float = 95.0,
+) -> tuple[float, float]:
+    """Percentile bootstrap CI for the OLS slope (deterministic for a seed)."""
+    n = len(x)
+    if n < 3 or iterations < 2:
+        return float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(iterations, n))
+    xs, ys = x[idx], y[idx]
+    xc = xs - xs.mean(axis=1, keepdims=True)
+    yc = ys - ys.mean(axis=1, keepdims=True)
+    denom = (xc**2).sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        slopes = np.where(denom > 0, (xc * yc).sum(axis=1) / denom, np.nan)
+    slopes = slopes[~np.isnan(slopes)]
+    if len(slopes) < 2:
+        return float("nan"), float("nan")
+    tail = (100.0 - level) / 2.0
+    lo, hi = np.percentile(slopes, [tail, 100.0 - tail])
+    return float(lo), float(hi)
 
 
 class TireDegradationModel:
@@ -116,20 +188,7 @@ class TireDegradationModel:
     def to_dataframe(self) -> pd.DataFrame:
         """Convert fitted results to a flat DataFrame (empty if nothing fit)."""
         if not self._fits:
-            return pd.DataFrame(
-                columns=[
-                    "Driver",
-                    "FullName",
-                    "TeamName",
-                    "TeamColor",
-                    "Compound",
-                    "DegradationPerLap",
-                    "BasePaceSeconds",
-                    "R2Score",
-                    "SampleCount",
-                    "StintCount",
-                ]
-            )
+            return pd.DataFrame(columns=DEGRADATION_COLUMNS)
 
         rows = [
             {
@@ -143,6 +202,12 @@ class TireDegradationModel:
                 "R2Score": f.r2_score,
                 "SampleCount": f.sample_count,
                 "StintCount": f.stint_count,
+                "SlopeCILow": f.slope_ci_low,
+                "SlopeCIHigh": f.slope_ci_high,
+                "DegradationLow": f.slope_fuel_low,
+                "DegradationHigh": f.slope_fuel_high,
+                "MaxTyreAge": f.max_tyre_age,
+                "IsReliable": f.is_reliable,
             }
             for f in self._fits
         ]
@@ -156,8 +221,7 @@ class TireDegradationModel:
     ) -> float | np.ndarray:
         """Predict fuel-corrected lap time for a given tyre age using a prior fit.
 
-        Used by future crossover/strategy simulation (Phase 5+). Raises if no
-        matching fit exists.
+        Raises if no matching fit exists.
         """
         match = next(
             (f for f in self._fits if f.driver == driver and f.compound == compound),
@@ -170,27 +234,6 @@ class TireDegradationModel:
         ages = np.asarray(tyre_age, dtype=float)
         return match.base_pace_seconds + match.degradation_per_lap * ages
 
-    def estimate_crossover_lap(
-        self,
-        driver: str,
-        compound: str,
-        *,
-        stint_length_laps: int,
-        num_stops_two: int = 1,
-        num_stops_three: int = 2,
-    ) -> int | None:
-        """Placeholder for 2-stop vs 3-stop crossover lap (future Phase).
-
-        Compares total race time under equal stint lengths with different pit
-        counts. Returns the lap number where the faster strategy switches, or
-        ``None`` if no crossover within a typical race distance.
-
-        Not fully implemented in Phase 3 — returns ``None`` until strategy
-        simulation is wired in Phase 5.
-        """
-        _ = (driver, compound, stint_length_laps, num_stops_two, num_stops_three)
-        return None
-
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -200,33 +243,33 @@ class TireDegradationModel:
             raise DegradationModelError(f"Missing required columns: {sorted(missing)}")
 
     def _prepare_modelling_frame(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Filter to accurate, dry-weather-ish laps suitable for regression."""
-        out = df.copy()
+        """Filter to representative, dry-compound laps suitable for regression."""
+        out = df.dropna(subset=[self.TARGET, self.FEATURE, "Driver", "Compound"])
 
-        # Numeric targets/features only.
-        out = out.dropna(subset=[self.TARGET, self.FEATURE, "Driver", "Compound"])
-
-        if self.settings.require_accurate_laps and "IsAccurate" in out.columns:
-            out = out[out["IsAccurate"].fillna(True)]
+        # Representative laps: reuse the feature layer's flag, or compute it for
+        # frames that did not come through FeatureEngineer.
+        if "IsRepresentative" in out.columns:
+            out = out[out["IsRepresentative"].fillna(False).astype(bool)]
+        else:
+            out = out[lap_quality_mask(out, self.settings)]
 
         # Drop wet/intermediate compounds — different physics.
-        if "Compound" in out.columns:
-            out = out[~out["Compound"].astype(str).str.upper().isin({"INTERMEDIATE", "WET"})]
+        out = out[~out["Compound"].astype(str).str.upper().isin({"INTERMEDIATE", "WET", "UNKNOWN", "NAN"})]
 
-        # Require meaningful stint length per (Driver, Stint).
+        # Require meaningful stint length per (Driver, Stint) *after* filtering,
+        # so a stint mostly spent under the safety car is not fitted on 2 laps.
         if "Stint" in out.columns:
-            stint_lengths = out.groupby(["Driver", "Stint"]).size()
-            valid_stints = stint_lengths[stint_lengths >= self.settings.min_stint_laps].index
-            out = out.set_index(["Driver", "Stint"]).loc[valid_stints].reset_index()
+            sizes = out.groupby(["Driver", "Stint"])["Stint"].transform("size")
+            out = out[sizes >= self.settings.min_stint_laps]
 
-        return out
+        return out.copy()
 
     def _fit_group(
         self,
         driver: str,
         compound: str,
         group: pd.DataFrame,
-        source: pd.DataFrame,
+        source: pd.DataFrame,  # noqa: ARG002 - kept for API stability
     ) -> DegradationFit | None:
         """Fit one linear model; return None if sample size is too small."""
         if len(group) < self.settings.min_samples_per_group:
@@ -239,26 +282,52 @@ class TireDegradationModel:
             )
             return None
 
-        x = group[[self.FEATURE]].values
-        y = group[self.TARGET].values
+        x = group[self.FEATURE].to_numpy(dtype=float)
+        y = group[self.TARGET].to_numpy(dtype=float)
 
         model = LinearRegression()
-        model.fit(x, y)
+        model.fit(x.reshape(-1, 1), y)
+        slope = float(model.coef_[0])
+        r2 = float(model.score(x.reshape(-1, 1), y))
 
-        r2 = float(model.score(x, y))
-        identity = source.loc[source["Driver"] == driver].iloc[0]
+        ci_low, ci_high = bootstrap_slope_ci(
+            x,
+            y,
+            iterations=self.settings.bootstrap_iterations,
+            seed=self.settings.bootstrap_seed,
+        )
 
+        # Fuel sensitivity: re-derive the target with a different fuel penalty.
+        fuel_low = fuel_high = float("nan")
+        if {"LapTimeSeconds", "FuelMassKg"}.issubset(group.columns):
+            raw = group["LapTimeSeconds"].to_numpy(dtype=float)
+            fuel = group["FuelMassKg"].to_numpy(dtype=float)
+            fuel_low = _ols_slope(x, raw - self.settings.fuel_penalty_low * fuel)
+            fuel_high = _ols_slope(x, raw - self.settings.fuel_penalty_high * fuel)
+
+        # Identity columns ride along on every lap row of the group.
+        first = group.iloc[0]
         stint_count = int(group["Stint"].nunique()) if "Stint" in group.columns else 1
+
+        def _ident(col: str):
+            value = first.get(col)
+            return None if value is None or (not isinstance(value, str) and pd.isna(value)) else value
 
         return DegradationFit(
             driver=driver,
-            full_name=identity.get("FullName") if hasattr(identity, "get") else None,
-            team_name=identity.get("TeamName") if hasattr(identity, "get") else None,
-            team_color=identity.get("TeamColor") if hasattr(identity, "get") else None,
+            full_name=_ident("FullName"),
+            team_name=_ident("TeamName"),
+            team_color=_ident("TeamColor"),
             compound=str(compound),
-            degradation_per_lap=float(model.coef_[0]),
+            degradation_per_lap=slope,
             base_pace_seconds=float(model.intercept_),
             r2_score=r2,
             sample_count=len(group),
             stint_count=stint_count,
+            slope_ci_low=ci_low,
+            slope_ci_high=ci_high,
+            slope_fuel_low=fuel_low,
+            slope_fuel_high=fuel_high,
+            max_tyre_age=float(np.nanmax(x)),
+            is_reliable=bool(r2 >= self.settings.min_r2 and slope > 0),
         )
