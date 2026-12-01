@@ -12,6 +12,15 @@ from src.pipeline.ingest import SessionLoader, SessionLoadError
 from tests.synthetic import make_race
 
 
+class DataNotLoadedError(Exception):
+    """Stand-in for FastF1's DataNotLoadedError.
+
+    Its import path differs between FastF1 releases (it is not importable from
+    ``fastf1.core`` in newer 3.x), and SessionLoader deliberately catches plain
+    ``Exception`` so it does not depend on that internal. The tests mirror that.
+    """
+
+
 class FakeSession:
     """Mimics fastf1.core.Session closely enough for SessionLoader."""
 
@@ -81,7 +90,7 @@ def test_load_success_converts_lap_times_and_cleans_results(patch_fastf1):
 
 def test_stream_failure_becomes_session_load_error(patch_fastf1):
     """Was: a raw DataNotLoadedError escaped because FastF1 only fails on access."""
-    session = FakeSession(laps_error=fastf1.core.DataNotLoadedError("laps not loaded"))
+    session = FakeSession(laps_error=DataNotLoadedError("laps not loaded"))
     with pytest.raises(SessionLoadError) as err:
         patch_fastf1(session).load()
     assert "network" in str(err.value).lower()
@@ -96,8 +105,8 @@ def test_empty_laps_is_a_load_error(patch_fastf1):
 def test_missing_results_and_weather_degrade_gracefully(patch_fastf1):
     session = FakeSession(
         laps=_raw_laps(),
-        results_error=fastf1.core.DataNotLoadedError("no results"),
-        weather_error=fastf1.core.DataNotLoadedError("no weather"),
+        results_error=DataNotLoadedError("no results"),
+        weather_error=DataNotLoadedError("no weather"),
     )
     loader = patch_fastf1(session).load()
     assert loader.results.empty

@@ -7,7 +7,8 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest no longer ships Python 3.9 (setup-python 404s).
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
